@@ -1,0 +1,31 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Local runtime state, secrets, and user configs (must NEVER be committed)
+keel.toml
+runtime.yaml
+*.local.toml
+*.local.yaml
+*.local.yml
+*.secret
+.env
+.env.*
+snapshots/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.mmdb
+*.dat
+
+# Binaries & drivers
+*.exe
+*.dll
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
