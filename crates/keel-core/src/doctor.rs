@@ -2,6 +2,7 @@ use crate::config::{KeelConfig, KeelPaths};
 use anyhow::Result;
 use serde::Serialize;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,7 +44,8 @@ pub async fn run_doctor(cfg: &KeelConfig, paths: &KeelPaths) -> Result<DoctorRep
     });
 
     // 2. Proxy core binary
-    match cfg.resolve_core_binary(paths) {
+    let core_bin = cfg.resolve_core_binary(paths);
+    match &core_bin {
         Some(bin) => checks.push(CheckItem {
             name: "core_binary".to_string(),
             status: "ok".to_string(),
@@ -77,10 +79,13 @@ pub async fn run_doctor(cfg: &KeelConfig, paths: &KeelPaths) -> Result<DoctorRep
     // 4. DNS Fake-IP sanity
     checks.push(check_dns_sanity());
 
-    // 5. Windows NIC power-saving & WinINET proxy check
+    // 5. Windows WinINET, Firewall Inbound (for mixed/system TUN), and NIC EEE checks
     #[cfg(windows)]
     {
         checks.push(check_wininet_proxy());
+        if let Some(bin) = &core_bin {
+            checks.push(check_firewall_allow(bin, cfg.tun.enable, &cfg.tun.stack));
+        }
         checks.push(check_nic_power_saving());
     }
 
@@ -97,7 +102,7 @@ pub async fn run_doctor(cfg: &KeelConfig, paths: &KeelPaths) -> Result<DoctorRep
 pub async fn probe_http(name: &str, url: &str, proxy: Option<&str>) -> CheckItem {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
-        .user_agent("keel-probe/0.2");
+        .user_agent("keel-probe/0.3");
     builder = match proxy {
         Some(p) => match reqwest::Proxy::all(p) {
             Ok(px) => builder.proxy(px),
@@ -196,6 +201,57 @@ fn check_wininet_proxy() -> CheckItem {
             name: "wininet_proxy".to_string(),
             status: "warn".to_string(),
             detail: format!("unable to query WinINET registry: {e}"),
+        },
+    }
+}
+
+#[cfg(windows)]
+fn check_firewall_allow(core_bin: &Path, tun_enabled: bool, tun_stack: &str) -> CheckItem {
+    let target = core_bin.to_string_lossy().replace('\'', "''");
+    let cmd = format!(
+        "$p = '{target}'; $hits = @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object {{ $_.Program -ieq $p }} | ForEach-Object {{ Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $_ -ErrorAction SilentlyContinue }} | Where-Object {{ $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' }}); Write-Output $hits.Count"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &cmd])
+        .output();
+
+    let requires_inbound = tun_enabled && matches!(tun_stack, "mixed" | "system");
+    match out {
+        Ok(o) if o.status.success() => {
+            let count: u32 = String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            if count > 0 {
+                CheckItem {
+                    name: "firewall".to_string(),
+                    status: "ok".to_string(),
+                    detail: format!(
+                        "Inbound Allow rule present for {} ({count})",
+                        core_bin.display()
+                    ),
+                }
+            } else if requires_inbound {
+                CheckItem {
+                    name: "firewall".to_string(),
+                    status: "warn".to_string(),
+                    detail: format!(
+                        "no Inbound Allow firewall rule for {}; `tun.stack = {tun_stack}` TCP may hang until `keel service install` adds it",
+                        core_bin.display()
+                    ),
+                }
+            } else {
+                CheckItem {
+                    name: "firewall".to_string(),
+                    status: "ok".to_string(),
+                    detail: "no Inbound Allow rule needed for current TUN mode".to_string(),
+                }
+            }
+        }
+        _ => CheckItem {
+            name: "firewall".to_string(),
+            status: "warn".to_string(),
+            detail: "unable to query Windows Firewall rules".to_string(),
         },
     }
 }

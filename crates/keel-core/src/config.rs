@@ -39,6 +39,7 @@ impl KeelPaths {
         fs::create_dir_all(self.snapshots_dir())?;
         fs::create_dir_all(self.core_dir())?;
         fs::create_dir_all(self.ui_dir())?;
+        fs::create_dir_all(self.logs_dir())?;
         Ok(())
     }
 
@@ -80,6 +81,14 @@ impl KeelPaths {
 
     pub fn ui_dir(&self) -> PathBuf {
         self.core_dir().join("ui")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.home.join("logs")
+    }
+
+    pub fn core_log_file(&self) -> PathBuf {
+        self.logs_dir().join("mihomo.log")
     }
 
     pub fn standalone_core_binary(&self) -> PathBuf {
@@ -142,19 +151,16 @@ impl KeelConfig {
     }
 
     pub fn resolve_core_binary(&self, paths: &KeelPaths) -> Option<PathBuf> {
-        // 1. Prefer Keel's own standalone core binary inside %LOCALAPPDATA%\Keel\core\.
         let standalone = paths.standalone_core_binary();
         if standalone.exists() {
             return Some(standalone);
         }
-        // 2. Explicit override in keel.toml.
         if let Some(explicit) = &self.core.binary_path {
             let path = PathBuf::from(explicit);
             if path.exists() {
                 return Some(path);
             }
         }
-        // 3. Common fallback locations.
         let candidates = [
             "mihomo.exe",
             "mihomo",
@@ -176,6 +182,7 @@ impl KeelConfig {
 pub struct CoreConfig {
     pub engine: String,
     pub binary_path: Option<String>,
+    pub interface_name: Option<String>,
     pub mixed_port: u16,
     pub controller_addr: String,
     pub log_level: String,
@@ -190,6 +197,7 @@ impl Default for CoreConfig {
         Self {
             engine: "mihomo".to_string(),
             binary_path: None,
+            interface_name: None,
             mixed_port: 7897,
             controller_addr: "127.0.0.1:9097".to_string(),
             log_level: "info".to_string(),
@@ -227,6 +235,7 @@ pub struct DnsConfig {
     pub listen: String,
     pub fake_ip_range: String,
     pub prefer_h3: bool,
+    pub respect_rules: bool,
     pub default_nameservers: Vec<String>,
     pub domestic_nameservers: Vec<String>,
     pub overseas_fallback: Vec<String>,
@@ -239,6 +248,7 @@ impl Default for DnsConfig {
             listen: "127.0.0.1:1053".to_string(),
             fake_ip_range: "198.18.0.1/16".to_string(),
             prefer_h3: false,
+            respect_rules: false,
             default_nameservers: vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()],
             domestic_nameservers: vec![
                 "https://dns.alidns.com/dns-query".to_string(),
@@ -264,6 +274,7 @@ pub struct WatchdogConfig {
     pub fail_threshold: u32,
     pub probe_timeout_ms: u64,
     pub max_memory_mb: u64,
+    pub auto_sync_interval_hours: u64,
     pub direct_probe_url: String,
     pub proxy_probe_urls: Vec<String>,
     pub primary_group: String,
@@ -279,6 +290,7 @@ impl Default for WatchdogConfig {
             fail_threshold: 2,
             probe_timeout_ms: 5000,
             max_memory_mb: 512,
+            auto_sync_interval_hours: 6,
             direct_probe_url: "https://www.baidu.com".to_string(),
             proxy_probe_urls: vec![
                 "http://www.gstatic.com/generate_204".to_string(),
@@ -315,12 +327,19 @@ impl Default for RoutingConfig {
                 "oaiusercontent.com".to_string(),
                 "anthropic.com".to_string(),
                 "claude.ai".to_string(),
+                "claude.com".to_string(),
+                "cursor.sh".to_string(),
+                "cursor.com".to_string(),
                 "googleapis.com".to_string(),
                 "gemini.google.com".to_string(),
                 "aistudio.google.com".to_string(),
                 "github.com".to_string(),
                 "githubusercontent.com".to_string(),
                 "githubcopilot.com".to_string(),
+                "huggingface.co".to_string(),
+                "pypi.org".to_string(),
+                "crates.io".to_string(),
+                "npmjs.org".to_string(),
             ],
             residential_domains: Vec::new(),
         }
@@ -368,8 +387,10 @@ pub fn default_template_toml() -> &'static str {
 
 [core]
 engine = "mihomo"
-# Optional explicit path; by default Keel uses %LOCALAPPDATA%\Keel\core\mihomo.exe (install via `keel core install`)
+# Optional explicit path; by default Keel uses %LOCALAPPDATA%\Keel\core\mihomo.exe (`keel core install`)
 # binary_path = "C:\\Path\\To\\mihomo.exe"
+# Optional explicit physical adapter name to prevent Hyper-V/WSL2 virtual adapter mis-binding:
+# interface_name = "Ethernet"
 mixed_port = 7897
 controller_addr = "127.0.0.1:9097"
 log_level = "info"
@@ -388,6 +409,7 @@ strict_route = false
 listen = "127.0.0.1:1053"
 fake_ip_range = "198.18.0.1/16"
 prefer_h3 = false
+respect_rules = false
 default_nameservers = ["223.5.5.5", "119.29.29.29"]
 domestic_nameservers = [
   "https://dns.alidns.com/dns-query",
@@ -408,6 +430,7 @@ retry_delay_secs = 3
 fail_threshold = 2
 probe_timeout_ms = 5000
 max_memory_mb = 512
+auto_sync_interval_hours = 6
 direct_probe_url = "https://www.baidu.com"
 proxy_probe_urls = [
   "http://www.gstatic.com/generate_204",
@@ -423,10 +446,19 @@ ai_domains = [
   "chatgpt.com",
   "anthropic.com",
   "claude.ai",
+  "claude.com",
+  "cursor.sh",
+  "cursor.com",
   "googleapis.com",
   "gemini.google.com",
+  "aistudio.google.com",
   "github.com",
   "githubusercontent.com",
+  "githubcopilot.com",
+  "huggingface.co",
+  "pypi.org",
+  "crates.io",
+  "npmjs.org",
 ]
 residential_domains = []
 
@@ -462,9 +494,11 @@ mod tests {
         assert_eq!(cfg.core.mixed_port, 7897);
         assert_eq!(cfg.dns.fake_ip_range, "198.18.0.1/16");
         assert!(!cfg.dns.prefer_h3);
+        assert!(!cfg.dns.respect_rules);
         assert_eq!(cfg.tun.stack, "mixed");
         assert!(cfg.core.tcp_concurrent);
         assert!(cfg.core.manage_wininet);
+        assert_eq!(cfg.watchdog.auto_sync_interval_hours, 6);
     }
 
     #[test]

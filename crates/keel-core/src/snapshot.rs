@@ -164,35 +164,41 @@ fn fallback_to_snapshot(
 async fn fetch_remote_payload(url: &str, mixed_port: u16) -> Result<String> {
     let direct_client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(12))
         .user_agent("clash.meta/keel")
         .build()?;
-
-    if let Ok(resp) = direct_client.get(url).send().await
-        && resp.status().is_success()
-        && let Ok(body) = resp.text().await
-        && !body.trim().is_empty()
-    {
-        return Ok(body);
-    }
 
     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
     let proxied_client = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(&proxy_url)?)
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(18))
         .user_agent("clash.meta/keel")
         .build()?;
 
-    let resp = proxied_client
-        .get(url)
-        .send()
-        .await
-        .context("both direct and proxied subscription requests failed")?;
-    if !resp.status().is_success() {
-        bail!("upstream HTTP status {}", resp.status());
+    // Try direct first (2 attempts), then fall back to local proxy (2 attempts).
+    let mut last_err = String::new();
+    for (label, client) in [("direct", &direct_client), ("proxy", &proxied_client)] {
+        for attempt in 1..=2u8 {
+            match client.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(body) if !body.trim().is_empty() => return Ok(body),
+                    Ok(_) => last_err = format!("{label} attempt {attempt}: empty body"),
+                    Err(e) => last_err = format!("{label} attempt {attempt}: {e}"),
+                },
+                Ok(resp) => {
+                    last_err = format!("{label} attempt {attempt}: HTTP {}", resp.status());
+                }
+                Err(e) => {
+                    last_err = format!("{label} attempt {attempt}: {e}");
+                }
+            }
+            if attempt == 1 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
     }
-    let body = resp.text().await?;
-    Ok(body)
+
+    bail!("subscription fetch failed ({last_err})")
 }
 
 pub fn save_snapshot(paths: &KeelPaths, source_name: &str, nodes: &[ProxyNode]) -> Result<()> {

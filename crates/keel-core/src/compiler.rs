@@ -9,18 +9,31 @@ const DEFAULT_FAKE_IP_FILTER: &[&str] = &[
     "*.lan",
     "*.local",
     "*.arpa",
+    "*.home.arpa",
     "localhost.ptlogin2.qq.com",
     "localhost.sec.qq.com",
+    "localhost.work.weixin.qq.com",
     "time.*.com",
     "time.*.gov",
     "time.*.edu.cn",
+    "time.*.apple.com",
     "ntp.*.com",
+    "+.pool.ntp.org",
     "+.msftconnecttest.com",
     "+.msftncsi.com",
     "+.stun.*.*",
     "+.stun.*.*.*",
     "+.stun.*.*.*.*",
+    "+.stun.*.*.*.*.*",
     "+.market.xiaomi.com",
+    "+.push.apple.com",
+    "+.srv.nintendo.net",
+    "+.stun.playstation.net",
+    "xbox.*.microsoft.com",
+    "+.xboxlive.com",
+    "+.battlenet.com.cn",
+    "+.wotgame.cn",
+    "+.tailscale.com",
     "WORKGROUP",
 ];
 
@@ -56,6 +69,16 @@ pub fn compile_mihomo_config(
     insert_str(&mut root, "external-controller", &cfg.core.controller_addr);
     insert_str(&mut root, "secret", controller_secret);
 
+    if let Some(iface) = cfg
+        .core
+        .interface_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        insert_str(&mut root, "interface-name", iface);
+    }
+
     // Mount Zashboard / static Web UI automatically when installed inside core/ui.
     if core_dir.join("ui").join("index.html").exists() {
         insert_str(&mut root, "external-ui", "ui");
@@ -69,13 +92,17 @@ pub fn compile_mihomo_config(
         Value::Mapping(profile),
     );
 
+    let has_country_mmdb =
+        core_dir.join("Country.mmdb").exists() || core_dir.join("geoip.dat").exists();
+    let has_geosite = core_dir.join("geosite.dat").exists();
+
     root.insert(
         Value::String("sniffer".to_string()),
         Value::Mapping(build_sniffer()),
     );
     root.insert(
         Value::String("dns".to_string()),
-        Value::Mapping(build_dns(cfg)),
+        Value::Mapping(build_dns(cfg, has_geosite)),
     );
     root.insert(
         Value::String("tun".to_string()),
@@ -114,11 +141,7 @@ pub fn compile_mihomo_config(
         Value::Sequence(groups),
     );
 
-    let has_country_mmdb =
-        core_dir.join("Country.mmdb").exists() || core_dir.join("geoip.dat").exists();
-    let has_geosite = core_dir.join("geosite.dat").exists();
     let has_residential = nodes.iter().any(|n| n.tier == SourceTier::Residential);
-
     let rules = build_rules(cfg, has_residential, has_geosite, has_country_mmdb);
     root.insert(Value::String("rules".to_string()), Value::Sequence(rules));
 
@@ -184,15 +207,19 @@ fn build_sniffer() -> Mapping {
     sniffer
 }
 
-fn build_dns(cfg: &KeelConfig) -> Mapping {
+fn build_dns(cfg: &KeelConfig, has_geosite: bool) -> Mapping {
     let mut dns = Mapping::new();
     insert_bool(&mut dns, "enable", true);
+    insert_str(&mut dns, "cache-algorithm", "arc");
     insert_str(&mut dns, "listen", &cfg.dns.listen);
     insert_bool(&mut dns, "ipv6", cfg.core.ipv6);
     insert_bool(&mut dns, "prefer-h3", cfg.dns.prefer_h3);
-    insert_bool(&mut dns, "respect-rules", true);
+    insert_bool(&mut dns, "respect-rules", cfg.dns.respect_rules);
+    insert_bool(&mut dns, "use-hosts", true);
+    insert_bool(&mut dns, "use-system-hosts", true);
     insert_str(&mut dns, "enhanced-mode", "fake-ip");
     insert_str(&mut dns, "fake-ip-range", &cfg.dns.fake_ip_range);
+    insert_str(&mut dns, "fake-ip-filter-mode", "blacklist");
 
     let mut filters: Vec<Value> = DEFAULT_FAKE_IP_FILTER
         .iter()
@@ -206,6 +233,7 @@ fn build_dns(cfg: &KeelConfig) -> Mapping {
         Value::Sequence(filters),
     );
 
+    // Pure IP resolvers only to avoid chicken-and-egg DoH bootstrap deadlocks.
     dns.insert(
         Value::String("default-nameserver".to_string()),
         str_seq(&cfg.dns.default_nameservers),
@@ -218,6 +246,28 @@ fn build_dns(cfg: &KeelConfig) -> Mapping {
         Value::String("direct-nameserver".to_string()),
         str_seq(&cfg.dns.domestic_nameservers),
     );
+
+    // Explicit domestic/private policy prevents overseas DNS latency or CDN mismatch.
+    let mut policy = Mapping::new();
+    if has_geosite {
+        policy.insert(
+            Value::String("geosite:cn,private".to_string()),
+            str_seq(&cfg.dns.domestic_nameservers),
+        );
+    }
+    for domain in &cfg.routing.direct_domains {
+        policy.insert(
+            Value::String(format!("+.{domain}")),
+            str_seq(&cfg.dns.domestic_nameservers),
+        );
+    }
+    if !policy.is_empty() {
+        dns.insert(
+            Value::String("nameserver-policy".to_string()),
+            Value::Mapping(policy),
+        );
+    }
+
     dns.insert(
         Value::String("nameserver".to_string()),
         str_seq(&cfg.dns.domestic_nameservers),
@@ -230,6 +280,12 @@ fn build_dns(cfg: &KeelConfig) -> Mapping {
     let mut filter = Mapping::new();
     insert_bool(&mut filter, "geoip", true);
     insert_str(&mut filter, "geoip-code", "CN");
+    if has_geosite {
+        filter.insert(
+            Value::String("geosite".to_string()),
+            str_seq(&["gfw".to_string()]),
+        );
+    }
     filter.insert(
         Value::String("ipcidr".to_string()),
         str_seq(&["240.0.0.0/4".to_string(), "0.0.0.0/32".to_string()]),
@@ -243,11 +299,18 @@ fn build_dns(cfg: &KeelConfig) -> Mapping {
 
 fn build_tun(cfg: &KeelConfig) -> Mapping {
     let mut tun = Mapping::new();
+    let explicit_iface = cfg
+        .core
+        .interface_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
     insert_bool(&mut tun, "enable", cfg.tun.enable);
     insert_str(&mut tun, "stack", &cfg.tun.stack);
     insert_bool(&mut tun, "auto-route", true);
     insert_bool(&mut tun, "strict-route", cfg.tun.strict_route);
-    insert_bool(&mut tun, "auto-detect-interface", true);
+    insert_bool(&mut tun, "auto-detect-interface", !explicit_iface);
     insert_u64(&mut tun, "mtu", cfg.tun.mtu as u64);
     tun.insert(
         Value::String("dns-hijack".to_string()),
@@ -330,29 +393,56 @@ fn build_proxy_groups(nodes: &[ProxyNode]) -> (Vec<Value>, Vec<String>) {
     push_group(
         &mut groups,
         &mut group_names,
-        make_probe_group("Auto-Failover", "fallback", &failover_chain, 120, None),
+        make_probe_group(
+            "Auto-Failover",
+            "fallback",
+            &failover_chain,
+            180,
+            None,
+            false,
+        ),
     );
 
-    // Auto-Fastest across all general nodes
+    // Auto-Fastest across all general nodes (lazy to save background probe overhead)
     if !non_residential.is_empty() {
         push_group(
             &mut groups,
             &mut group_names,
-            make_probe_group("Auto-Fastest", "url-test", &non_residential, 180, Some(80)),
+            make_probe_group(
+                "Auto-Fastest",
+                "url-test",
+                &non_residential,
+                300,
+                Some(80),
+                true,
+            ),
         );
     }
 
-    // Dedicated AI & developer group
-    let mut ai_members = Vec::new();
+    // Resilient AI-Auto fallback chain so AI/Dev traffic never stalls if VPS drops
+    let mut ai_chain = Vec::new();
     if !fallback_vps.is_empty() {
-        ai_members.push("Fallback-VPS".to_string());
+        ai_chain.push("Fallback-VPS".to_string());
     }
     for preferred in ["US", "SG", "JP", "TW"] {
         if regions.iter().any(|(r, _)| r == preferred) {
-            ai_members.push(preferred.to_string());
+            ai_chain.push(preferred.to_string());
         }
     }
-    ai_members.push("Auto-Failover".to_string());
+    ai_chain.push("Auto-Failover".to_string());
+
+    push_group(
+        &mut groups,
+        &mut group_names,
+        make_probe_group("AI-Auto", "fallback", &ai_chain, 180, None, false),
+    );
+
+    let mut ai_members = vec!["AI-Auto".to_string()];
+    for item in &ai_chain {
+        if !ai_members.contains(item) {
+            ai_members.push(item.clone());
+        }
+    }
     ai_members.push("Select".to_string());
     push_group(
         &mut groups,
@@ -365,30 +455,30 @@ fn build_proxy_groups(nodes: &[ProxyNode]) -> (Vec<Value>, Vec<String>) {
         push_group(
             &mut groups,
             &mut group_names,
-            make_probe_group("Primary-Auto", "url-test", &primary, 180, Some(80)),
+            make_probe_group("Primary-Auto", "url-test", &primary, 180, Some(80), false),
         );
     }
     if !backup.is_empty() {
         push_group(
             &mut groups,
             &mut group_names,
-            make_probe_group("Backup-Auto", "url-test", &backup, 180, Some(80)),
+            make_probe_group("Backup-Auto", "url-test", &backup, 300, Some(80), true),
         );
     }
     if !fallback_vps.is_empty() {
         push_group(
             &mut groups,
             &mut group_names,
-            make_probe_group("Fallback-VPS", "fallback", &fallback_vps, 120, None),
+            make_probe_group("Fallback-VPS", "fallback", &fallback_vps, 180, None, false),
         );
     }
 
-    // Regional auto groups
+    // Regional auto groups (lazy to avoid unnecessary background probes)
     for (rname, rnodes) in regions {
         push_group(
             &mut groups,
             &mut group_names,
-            make_probe_group(&rname, "url-test", &rnodes, 240, Some(80)),
+            make_probe_group(&rname, "url-test", &rnodes, 300, Some(80), true),
         );
     }
 
@@ -543,6 +633,7 @@ fn make_probe_group(
     members: &[String],
     interval: u64,
     tolerance: Option<u64>,
+    lazy: bool,
 ) -> Mapping {
     let mut m = Mapping::new();
     insert_str(&mut m, "name", name);
@@ -550,7 +641,9 @@ fn make_probe_group(
     m.insert(Value::String("proxies".to_string()), str_seq(members));
     insert_str(&mut m, "url", "http://www.gstatic.com/generate_204");
     insert_u64(&mut m, "interval", interval);
-    insert_bool(&mut m, "lazy", false);
+    insert_u64(&mut m, "timeout", 5000);
+    insert_u64(&mut m, "max-failed-times", 3);
+    insert_bool(&mut m, "lazy", lazy);
     if let Some(tol) = tolerance {
         insert_u64(&mut m, "tolerance", tol);
     }
@@ -608,8 +701,10 @@ mod tests {
     }
 
     #[test]
-    fn compiles_sovereign_dns_tun_and_tiered_groups() {
-        let cfg = KeelConfig::default();
+    fn compiles_sovereign_dns_tun_and_resilient_ai_auto_groups() {
+        let mut cfg = KeelConfig::default();
+        cfg.core.interface_name = Some("Ethernet".to_string());
+
         let nodes = vec![
             node("HK-01", SourceTier::Primary),
             node("US-01", SourceTier::Primary),
@@ -624,9 +719,14 @@ mod tests {
         assert_eq!(summary.total_nodes, 5);
         assert!(yaml.contains("fake-ip-range: 198.18.0.1/16"));
         assert!(yaml.contains("prefer-h3: false"));
+        assert!(yaml.contains("respect-rules: false"));
+        assert!(yaml.contains("cache-algorithm: arc"));
         assert!(yaml.contains("stack: mixed"));
+        assert!(yaml.contains("interface-name: Ethernet"));
+        assert!(yaml.contains("auto-detect-interface: false"));
         assert!(yaml.contains("tcp-concurrent: true"));
         assert!(summary.groups.contains(&"Auto-Failover".to_string()));
+        assert!(summary.groups.contains(&"AI-Auto".to_string()));
         assert!(summary.groups.contains(&"AI-Dev".to_string()));
         assert!(summary.groups.contains(&"Fallback-VPS".to_string()));
         assert!(summary.groups.contains(&"Residential".to_string()));

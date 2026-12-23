@@ -33,6 +33,19 @@ struct DelayResponse {
     delay: u64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct ConnectionsResponse {
+    #[serde(default)]
+    connections: Vec<ActiveConnection>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ActiveConnection {
+    id: String,
+    #[serde(default)]
+    chains: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MihomoClient {
     base_url: String,
@@ -101,13 +114,32 @@ impl MihomoClient {
         Ok(())
     }
 
-    pub async fn close_all_connections(&self) -> Result<()> {
+    /// Closes only proxied connections matching `target_chain` (or all non-DIRECT
+    /// connections when `None`), leaving DIRECT traffic (SSH, LAN, local apps) intact.
+    pub async fn close_proxied_connections(&self, target_chain: Option<&str>) -> Result<usize> {
         let url = format!("{}/connections", self.base_url);
-        let resp = self.auth(self.http.delete(&url)).send().await?;
+        let resp = self.auth(self.http.get(&url)).send().await?;
         if !resp.status().is_success() {
-            bail!("mihomo DELETE /connections returned {}", resp.status());
+            bail!("mihomo GET /connections returned {}", resp.status());
         }
-        Ok(())
+        let body: ConnectionsResponse = resp.json().await?;
+        let ids: Vec<String> = body
+            .connections
+            .into_iter()
+            .filter(|c| should_close_connection(&c.chains, target_chain))
+            .map(|c| c.id)
+            .collect();
+
+        let mut closed = 0usize;
+        for id in ids {
+            let del_url = format!("{}/connections/{}", self.base_url, encode_path_segment(&id));
+            if let Ok(r) = self.auth(self.http.delete(&del_url)).send().await
+                && r.status().is_success()
+            {
+                closed += 1;
+            }
+        }
+        Ok(closed)
     }
 
     pub async fn test_proxy_delay(
@@ -129,6 +161,28 @@ impl MihomoClient {
         }
         let body: DelayResponse = resp.json().await?;
         Ok(body.delay)
+    }
+
+    /// Triggers concurrent latency refresh across all members of a proxy group.
+    pub async fn test_group_delay(
+        &self,
+        group: &str,
+        test_url: &str,
+        timeout_ms: u64,
+    ) -> Result<HashMap<String, u64>> {
+        let encoded = encode_path_segment(group);
+        let url = format!("{}/group/{encoded}/delay", self.base_url);
+        let resp = self
+            .auth(self.http.get(&url))
+            .query(&[("url", test_url), ("timeout", &timeout_ms.to_string())])
+            .timeout(Duration::from_millis(timeout_ms + 2000))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("group delay test failed for `{group}` ({})", resp.status());
+        }
+        let body: HashMap<String, u64> = resp.json().await?;
+        Ok(body)
     }
 
     pub async fn reload_config_payload(&self, yaml_content: &str) -> Result<()> {
@@ -158,6 +212,22 @@ impl MihomoClient {
             .and_then(|c| c.as_array())
             .map(|a| a.len())
             .unwrap_or(0))
+    }
+}
+
+pub fn should_close_connection(chains: &[String], target_chain: Option<&str>) -> bool {
+    if chains.is_empty() {
+        return false;
+    }
+    if chains
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("DIRECT") || c.eq_ignore_ascii_case("REJECT"))
+    {
+        return false;
+    }
+    match target_chain {
+        Some(target) => chains.iter().any(|c| c == target),
+        None => true,
     }
 }
 
@@ -197,4 +267,32 @@ fn encode_path_segment(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_closes_direct_or_unrelated_connections() {
+        let direct = vec!["DIRECT".to_string()];
+        assert!(!should_close_connection(&direct, None));
+        assert!(!should_close_connection(&direct, Some("Select")));
+
+        let ai_conn = vec![
+            "VPS-9929".to_string(),
+            "AI-Auto".to_string(),
+            "AI-Dev".to_string(),
+        ];
+        assert!(!should_close_connection(&ai_conn, Some("Select")));
+        assert!(should_close_connection(&ai_conn, Some("AI-Dev")));
+        assert!(should_close_connection(&ai_conn, None));
+
+        let select_conn = vec![
+            "US-01".to_string(),
+            "Auto-Failover".to_string(),
+            "Select".to_string(),
+        ];
+        assert!(should_close_connection(&select_conn, Some("Select")));
+    }
 }

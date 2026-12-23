@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use tracing::{info, warn};
@@ -20,6 +21,7 @@ use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 struct ManagedChild {
     child: Child,
@@ -28,14 +30,16 @@ struct ManagedChild {
 }
 
 impl ManagedChild {
-    fn spawn(binary: &Path, core_dir: &Path, runtime_yaml: &Path) -> Result<Self> {
+    fn spawn(binary: &Path, core_dir: &Path, runtime_yaml: &Path, log_path: &Path) -> Result<Self> {
+        let (stdout_cfg, stderr_cfg) = open_rotating_log_stdio(log_path);
+
         let mut cmd = Command::new(binary);
         cmd.arg("-d")
             .arg(core_dir)
             .arg("-f")
             .arg(runtime_yaml)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg);
 
         #[cfg(windows)]
         {
@@ -125,10 +129,30 @@ impl Drop for ManagedChild {
     }
 }
 
+fn open_rotating_log_stdio(log_path: &Path) -> (Stdio, Stdio) {
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(log_path)
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        let rotated = log_path.with_extension("log.1");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(log_path, &rotated);
+    }
+    if let Ok(file) = OpenOptions::new().create(true).append(true).open(log_path)
+        && let Ok(err_file) = file.try_clone()
+    {
+        return (Stdio::from(file), Stdio::from(err_file));
+    }
+    (Stdio::null(), Stdio::null())
+}
+
 pub struct CoreSupervisor {
     binary: PathBuf,
     core_dir: PathBuf,
     runtime_yaml: PathBuf,
+    log_path: PathBuf,
     current: Option<ManagedChild>,
 }
 
@@ -136,11 +160,17 @@ pub struct CoreSupervisor {
 unsafe impl Send for CoreSupervisor {}
 
 impl CoreSupervisor {
-    pub fn new(binary: PathBuf, core_dir: PathBuf, runtime_yaml: PathBuf) -> Self {
+    pub fn new(
+        binary: PathBuf,
+        core_dir: PathBuf,
+        runtime_yaml: PathBuf,
+        log_path: PathBuf,
+    ) -> Self {
         Self {
             binary,
             core_dir,
             runtime_yaml,
+            log_path,
             current: None,
         }
     }
@@ -151,9 +181,19 @@ impl CoreSupervisor {
         {
             return Ok(child.pid());
         }
-        let managed = ManagedChild::spawn(&self.binary, &self.core_dir, &self.runtime_yaml)?;
+        let managed = ManagedChild::spawn(
+            &self.binary,
+            &self.core_dir,
+            &self.runtime_yaml,
+            &self.log_path,
+        )?;
         let pid = managed.pid();
-        info!(pid, binary = %self.binary.display(), "spawned supervised proxy core");
+        info!(
+            pid,
+            binary = %self.binary.display(),
+            log = %self.log_path.display(),
+            "spawned supervised proxy core"
+        );
         self.current = Some(managed);
         Ok(pid)
     }

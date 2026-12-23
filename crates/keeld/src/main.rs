@@ -8,8 +8,10 @@ use clap::Parser;
 use keel_core::config::{KeelConfig, KeelPaths};
 use keel_core::ledger::Ledger;
 use keel_core::wininet;
+use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use supervisor::CoreSupervisor;
 use tokio::sync::{Mutex, RwLock, oneshot};
 use tracing::{error, info, warn};
@@ -103,15 +105,24 @@ pub async fn run_daemon(
         );
     }
 
+    // Wait briefly for host IPv4 routing table during early Windows boot.
+    if is_windows_service {
+        wait_for_network_ready(Duration::from_secs(30)).await;
+    }
+
     let core_binary = cfg
         .resolve_core_binary(&paths)
         .context("mihomo binary not found; run `keel core install` or set `core.binary_path`")?;
     let secret = paths.ensure_control_secret()?;
 
-    let mut sup = CoreSupervisor::new(core_binary, paths.core_dir(), runtime_path.clone());
+    let mut sup = CoreSupervisor::new(
+        core_binary,
+        paths.core_dir(),
+        runtime_path.clone(),
+        paths.core_log_file(),
+    );
     let pid = sup.start()?;
 
-    // Manage user-session WinINET proxy cleanly only in live foreground mode.
     let managed_wininet = !shadow && !is_windows_service && cfg.core.manage_wininet;
     if managed_wininet {
         if let Err(e) = wininet::enable_proxy(cfg.core.mixed_port) {
@@ -152,6 +163,14 @@ pub async fn run_daemon(
         Arc::clone(&state),
     ));
 
+    let sync_handle = tokio::spawn(watchdog::run_auto_sync_loop(
+        cfg.clone(),
+        paths.clone(),
+        runtime_path.clone(),
+        secret.clone(),
+        shadow,
+    ));
+
     let api_handle = tokio::spawn({
         let cfg = cfg.clone();
         let paths = paths.clone();
@@ -170,7 +189,7 @@ pub async fn run_daemon(
     info!(
         shadow,
         mixed_port = cfg.core.mixed_port,
-        console = %format!("http://{}/", cfg.watchdog.control_addr),
+        control_api = %cfg.watchdog.control_addr,
         "keeld running"
     );
 
@@ -178,6 +197,7 @@ pub async fn run_daemon(
     info!("received shutdown signal; stopping proxy core");
 
     wd_handle.abort();
+    sync_handle.abort();
     api_handle.abort();
     supervisor.lock().await.stop();
 
@@ -190,4 +210,26 @@ pub async fn run_daemon(
     }
 
     Ok(())
+}
+
+async fn wait_for_network_ready(max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if has_routable_ipv4() {
+            return;
+        }
+        warn!("waiting for physical IPv4 route before starting proxy core...");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    warn!("proceeding with core startup after network readiness wait elapsed");
+}
+
+fn has_routable_ipv4() -> bool {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    if sock.connect("223.5.5.5:53").is_err() {
+        return false;
+    }
+    matches!(sock.local_addr(), Ok(addr) if !addr.ip().is_loopback() && !addr.ip().is_unspecified())
 }

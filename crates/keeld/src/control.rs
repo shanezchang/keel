@@ -6,12 +6,13 @@ use keel_core::mihomo::MihomoClient;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tracing::{error, info};
 
-const CONSOLE_HTML: &str = include_str!("ui.html");
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 pub async fn run_control_server(
     cfg: KeelConfig,
@@ -21,7 +22,7 @@ pub async fn run_control_server(
     state: Arc<RwLock<WatchdogSnapshot>>,
 ) -> Result<()> {
     let listener = TcpListener::bind(&cfg.watchdog.control_addr).await?;
-    info!(addr = %cfg.watchdog.control_addr, "control API & console listening");
+    info!(addr = %cfg.watchdog.control_addr, "control API listening");
 
     loop {
         let (stream, _) = listener.accept().await?;
@@ -40,6 +41,32 @@ pub async fn run_control_server(
     }
 }
 
+async fn read_http_headers(stream: &mut TcpStream) -> Result<Option<String>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+
+    loop {
+        let read_res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await;
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Ok(None),
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_HEADER_BYTES {
+            break;
+        }
+    }
+
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     cfg: KeelConfig,
@@ -48,24 +75,16 @@ async fn handle_connection(
     secret: String,
     state: Arc<RwLock<WatchdogSnapshot>>,
 ) -> Result<()> {
-    let mut buf = vec![0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
+    let Some(req_text) = read_http_headers(&mut stream).await? else {
         return Ok(());
-    }
-    let req_text = String::from_utf8_lossy(&buf[..n]);
+    };
+
     let mut lines = req_text.lines();
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or("/");
-
-    // Serve static console HTML shell unauthenticated; API calls strictly require Bearer token.
-    if method == "GET" && (path == "/" || path == "/ui") {
-        write_html(&mut stream, CONSOLE_HTML).await?;
-        return Ok(());
-    }
 
     let mut authorized = false;
     let expected_auth = format!("Bearer {secret}");
@@ -114,17 +133,6 @@ async fn handle_connection(
         }
     }
 
-    Ok(())
-}
-
-async fn write_html(stream: &mut TcpStream, body: &str) -> Result<()> {
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.shutdown().await?;
     Ok(())
 }
 

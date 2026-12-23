@@ -57,16 +57,7 @@ pub async fn install_mihomo_and_geodata(
     paths.ensure_dirs()?;
     let client = build_http_client(proxy_port)?;
 
-    // 1. Resolve latest official MetaCubeX/mihomo Windows amd64 release asset.
-    let release: Value = client
-        .get(MIHOMO_LATEST_RELEASE_API)
-        .send()
-        .await
-        .context("failed to query MetaCubeX/mihomo latest release API")?
-        .error_for_status()?
-        .json()
-        .await?;
-
+    let release = fetch_json_with_retry(&client, MIHOMO_LATEST_RELEASE_API).await?;
     let tag = release["tag_name"]
         .as_str()
         .unwrap_or("unknown")
@@ -99,12 +90,11 @@ pub async fn install_mihomo_and_geodata(
         .as_str()
         .context("asset missing browser_download_url")?;
 
-    let zip_bytes = download_bytes(&client, dl_url).await?;
+    let zip_bytes = download_bytes_with_retry(&client, dl_url).await?;
     extract_single_exe_from_zip(&zip_bytes, &paths.standalone_core_binary())?;
 
-    // 2. Download official MetaCubeX geodata into %LOCALAPPDATA%\Keel\core\.
     for (filename, url) in GEODATA_ASSETS {
-        let bytes = download_bytes(&client, url).await?;
+        let bytes = download_bytes_with_retry(&client, url).await?;
         atomic_write(&paths.core_dir().join(filename), &bytes)?;
     }
 
@@ -115,15 +105,7 @@ pub async fn install_zashboard_ui(paths: &KeelPaths, proxy_port: Option<u16>) ->
     paths.ensure_dirs()?;
     let client = build_http_client(proxy_port)?;
 
-    let release: Value = client
-        .get(ZASHBOARD_LATEST_RELEASE_API)
-        .send()
-        .await
-        .context("failed to query Zephyruso/zashboard latest release API")?
-        .error_for_status()?
-        .json()
-        .await?;
-
+    let release = fetch_json_with_retry(&client, ZASHBOARD_LATEST_RELEASE_API).await?;
     let tag = release["tag_name"]
         .as_str()
         .unwrap_or("unknown")
@@ -147,7 +129,7 @@ pub async fn install_zashboard_ui(paths: &KeelPaths, proxy_port: Option<u16>) ->
         .as_str()
         .context("zashboard asset missing browser_download_url")?;
 
-    let zip_bytes = download_bytes(&client, dl_url).await?;
+    let zip_bytes = download_bytes_with_retry(&client, dl_url).await?;
     extract_zip_tree(&zip_bytes, &paths.ui_dir())?;
     Ok(tag)
 }
@@ -155,7 +137,7 @@ pub async fn install_zashboard_ui(paths: &KeelPaths, proxy_port: Option<u16>) ->
 fn build_http_client(proxy_port: Option<u16>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
-        .user_agent("keel-asset-installer/0.2");
+        .user_agent("keel-asset-installer/0.3");
     if let Some(port) = proxy_port {
         let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?;
         builder = builder.proxy(proxy);
@@ -163,19 +145,41 @@ fn build_http_client(proxy_port: Option<u16>) -> Result<reqwest::Client> {
     Ok(builder.build()?)
 }
 
-async fn download_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("failed to download {url}"))?
-        .error_for_status()
-        .with_context(|| format!("non-success HTTP status for {url}"))?;
-    let bytes = resp.bytes().await?;
-    if bytes.is_empty() {
-        bail!("downloaded empty payload from {url}");
+async fn fetch_json_with_retry(client: &reqwest::Client, url: &str) -> Result<Value> {
+    let mut last_err = String::new();
+    for attempt in 1..=3u8 {
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                Ok(v) => return Ok(v),
+                Err(e) => last_err = e.to_string(),
+            },
+            Ok(resp) => last_err = format!("HTTP {}", resp.status()),
+            Err(e) => last_err = e.to_string(),
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_secs(u64::from(attempt))).await;
+        }
     }
-    Ok(bytes.to_vec())
+    bail!("failed to query {url} after 3 attempts: {last_err}")
+}
+
+async fn download_bytes_with_retry(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    let mut last_err = String::new();
+    for attempt in 1..=3u8 {
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(bytes) if !bytes.is_empty() => return Ok(bytes.to_vec()),
+                Ok(_) => last_err = "empty payload".to_string(),
+                Err(e) => last_err = e.to_string(),
+            },
+            Ok(resp) => last_err = format!("HTTP {}", resp.status()),
+            Err(e) => last_err = e.to_string(),
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_secs(u64::from(attempt))).await;
+        }
+    }
+    bail!("failed to download {url} after 3 attempts: {last_err}")
 }
 
 fn extract_single_exe_from_zip(zip_bytes: &[u8], dest: &Path) -> Result<()> {
@@ -203,7 +207,6 @@ fn extract_zip_tree(zip_bytes: &[u8], dest_dir: &Path) -> Result<()> {
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
         };
-        // Strip leading `dist/` folder if archive wraps files in a top-level dist directory.
         let stripped = rel.strip_prefix("dist").unwrap_or(&rel);
         if stripped.as_os_str().is_empty() {
             continue;
@@ -229,6 +232,15 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
     }
     let tmp = dest.with_extension("tmp");
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, dest)?;
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            bail!(
+                "cannot replace {} while it is running; stop `keeld` or `KeelService` first ({err})",
+                dest.display()
+            );
+        }
+        return Err(err).with_context(|| format!("failed to replace {}", dest.display()));
+    }
     Ok(())
 }

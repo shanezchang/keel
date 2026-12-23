@@ -108,7 +108,6 @@ fn parse_clash_yaml_proxies(raw_payload: &str) -> Result<Vec<Mapping>> {
 
     let mut out = Vec::new();
 
-    // 1. Standard `proxies` (or legacy `Proxy`) top-level list.
     for key in ["proxies", "Proxy"] {
         if let Some(val) = root.get(Value::String(key.to_string()))
             && let Some(seq) = val.as_sequence()
@@ -121,7 +120,6 @@ fn parse_clash_yaml_proxies(raw_payload: &str) -> Result<Vec<Mapping>> {
         }
     }
 
-    // 2. Inline `proxy-providers.<name>.payload` lists used by modern Mihomo profiles.
     if let Some(providers) = root
         .get(Value::String("proxy-providers".to_string()))
         .and_then(|v| v.as_mapping())
@@ -203,6 +201,7 @@ fn parse_anytls_uri(url: &Url) -> Option<Mapping> {
                 set_bool(&mut m, "skip-cert-verify", v == "1" || v == "true")
             }
             "fp" => set_str(&mut m, "client-fingerprint", &v),
+            "alpn" => set_alpn(&mut m, &v),
             _ => {}
         }
     }
@@ -223,6 +222,11 @@ fn parse_trojan_uri(url: &Url) -> Option<Mapping> {
     set_str(&mut m, "password", &password);
     set_bool(&mut m, "udp", true);
 
+    let mut net = String::new();
+    let mut ws_path = String::new();
+    let mut ws_host = String::new();
+    let mut grpc_service = String::new();
+
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
             "sni" | "peer" => set_str(&mut m, "sni", &v),
@@ -230,9 +234,15 @@ fn parse_trojan_uri(url: &Url) -> Option<Mapping> {
                 set_bool(&mut m, "skip-cert-verify", v == "1" || v == "true")
             }
             "fp" => set_str(&mut m, "client-fingerprint", &v),
+            "alpn" => set_alpn(&mut m, &v),
+            "type" if v != "tcp" => net = v.into_owned(),
+            "path" => ws_path = v.into_owned(),
+            "host" => ws_host = v.into_owned(),
+            "serviceName" => grpc_service = v.into_owned(),
             _ => {}
         }
     }
+    attach_transport_opts(&mut m, &net, &ws_path, &ws_host, &grpc_service);
     Some(m)
 }
 
@@ -251,15 +261,24 @@ fn parse_vless_uri(url: &Url) -> Option<Mapping> {
     set_bool(&mut m, "udp", true);
 
     let mut reality_opts = Mapping::new();
+    let mut net = String::new();
+    let mut ws_path = String::new();
+    let mut ws_host = String::new();
+    let mut grpc_service = String::new();
+
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
             "security" if v == "tls" || v == "reality" => set_bool(&mut m, "tls", true),
             "flow" if !v.is_empty() => set_str(&mut m, "flow", &v),
             "sni" => set_str(&mut m, "servername", &v),
             "fp" => set_str(&mut m, "client-fingerprint", &v),
+            "alpn" => set_alpn(&mut m, &v),
             "pbk" => set_str(&mut reality_opts, "public-key", &v),
             "sid" => set_str(&mut reality_opts, "short-id", &v),
-            "type" if v != "tcp" => set_str(&mut m, "network", &v),
+            "type" if v != "tcp" => net = v.into_owned(),
+            "path" => ws_path = v.into_owned(),
+            "host" => ws_host = v.into_owned(),
+            "serviceName" => grpc_service = v.into_owned(),
             _ => {}
         }
     }
@@ -269,6 +288,7 @@ fn parse_vless_uri(url: &Url) -> Option<Mapping> {
             Value::Mapping(reality_opts),
         );
     }
+    attach_transport_opts(&mut m, &net, &ws_path, &ws_host, &grpc_service);
     Some(m)
 }
 
@@ -290,6 +310,7 @@ fn parse_hysteria2_uri(url: &Url) -> Option<Mapping> {
             "insecure" => set_bool(&mut m, "skip-cert-verify", v == "1" || v == "true"),
             "obfs" => set_str(&mut m, "obfs", &v),
             "obfs-password" => set_str(&mut m, "obfs-password", &v),
+            "alpn" => set_alpn(&mut m, &v),
             _ => {}
         }
     }
@@ -363,16 +384,90 @@ fn parse_vmess_uri(encoded: &str) -> Option<Mapping> {
     set_u64(&mut m, "alterId", aid);
     set_str(&mut m, "cipher", "auto");
     set_bool(&mut m, "udp", true);
+
     if v.get("tls").and_then(|s| s.as_str()) == Some("tls") {
         set_bool(&mut m, "tls", true);
     }
-    if let Some(net) = v.get("net").and_then(|s| s.as_str())
-        && net != "tcp"
-        && !net.is_empty()
+    if let Some(sni) = v.get("sni").and_then(|s| s.as_str())
+        && !sni.is_empty()
     {
-        set_str(&mut m, "network", net);
+        set_str(&mut m, "servername", sni);
     }
+    if let Some(fp) = v.get("fp").and_then(|s| s.as_str())
+        && !fp.is_empty()
+    {
+        set_str(&mut m, "client-fingerprint", fp);
+    }
+    if let Some(alpn) = v.get("alpn").and_then(|s| s.as_str())
+        && !alpn.is_empty()
+    {
+        set_alpn(&mut m, alpn);
+    }
+
+    let net = v.get("net").and_then(|s| s.as_str()).unwrap_or("");
+    let path = v.get("path").and_then(|s| s.as_str()).unwrap_or("");
+    let ws_host = v.get("host").and_then(|s| s.as_str()).unwrap_or("");
+    attach_transport_opts(&mut m, net, path, ws_host, path);
     Some(m)
+}
+
+fn attach_transport_opts(
+    m: &mut Mapping,
+    network: &str,
+    ws_path: &str,
+    ws_host: &str,
+    grpc_service: &str,
+) {
+    match network {
+        "ws" => {
+            set_str(m, "network", "ws");
+            let mut ws_opts = Mapping::new();
+            if !ws_path.is_empty() {
+                set_str(&mut ws_opts, "path", ws_path);
+            }
+            if !ws_host.is_empty() {
+                let mut headers = Mapping::new();
+                set_str(&mut headers, "Host", ws_host);
+                ws_opts.insert(
+                    Value::String("headers".to_string()),
+                    Value::Mapping(headers),
+                );
+            }
+            if !ws_opts.is_empty() {
+                m.insert(
+                    Value::String("ws-opts".to_string()),
+                    Value::Mapping(ws_opts),
+                );
+            }
+        }
+        "grpc" => {
+            set_str(m, "network", "grpc");
+            if !grpc_service.is_empty() {
+                let mut grpc_opts = Mapping::new();
+                set_str(&mut grpc_opts, "grpc-service-name", grpc_service);
+                m.insert(
+                    Value::String("grpc-opts".to_string()),
+                    Value::Mapping(grpc_opts),
+                );
+            }
+        }
+        other if !other.is_empty() && other != "tcp" => {
+            set_str(m, "network", other);
+        }
+        _ => {}
+    }
+}
+
+fn set_alpn(m: &mut Mapping, raw: &str) {
+    let items: Vec<Value> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Value::String(s.to_string()))
+        .collect();
+    if !items.is_empty() {
+        m.insert(Value::String("alpn".to_string()), Value::Sequence(items));
+    }
 }
 
 fn sanitize_proxy_mapping(map: &mut Mapping, source: &SourceConfig) {
@@ -406,11 +501,11 @@ fn is_non_proxy_banner(name: &str, map: &Mapping) -> bool {
         "website",
         "support",
         "notice",
-        "\u{516C}\u{544A}",                 // Announcement banner
-        "\u{5B98}\u{7F51}",                 // Official site banner
-        "\u{5BA2}\u{670D}",                 // Support banner
-        "\u{5269}\u{4F59}\u{6D41}\u{91CF}", // Remaining traffic banner
-        "\u{5957}\u{9910}\u{5230}\u{671F}", // Plan expiration banner
+        "\u{516C}\u{544A}",
+        "\u{5B98}\u{7F51}",
+        "\u{5BA2}\u{670D}",
+        "\u{5269}\u{4F59}\u{6D41}\u{91CF}",
+        "\u{5957}\u{9910}\u{5230}\u{671F}",
     ];
     if banner_keywords.iter().any(|kw| lower.contains(kw)) {
         return true;
@@ -552,17 +647,28 @@ rules:
     }
 
     #[test]
-    fn parses_uri_list_and_injects_dialer_proxy() {
+    fn parses_uri_list_with_ws_grpc_alpn_and_dialer_proxy() {
         let mut src = sample_source(SourceKind::UriList, SourceTier::Residential);
         src.dialer_proxy = Some("US".to_string());
-        let uris = "socks5://user:pass@203.0.113.5:1080#Res-NY\nvless://11111111-1111-1111-1111-111111111111@198.51.100.2:443?security=reality&sni=example.com&pbk=dummykey&sid=abcd#VPS-9929";
+        let uris = concat!(
+            "socks5://user:pass@203.0.113.5:1080#Res-NY\n",
+            "vless://11111111-1111-1111-1111-111111111111@198.51.100.2:443?security=tls&type=ws&path=%2Fws&host=cdn.example.com&alpn=h2,http/1.1#VLESS-WS\n",
+            "trojan://dummy-pass@198.51.100.3:443?type=grpc&serviceName=tun-grpc&sni=grpc.example.com#Trojan-GRPC"
+        );
         let nodes = extract_nodes(uris, &src).expect("uri parse ok");
-        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes.len(), 3);
         assert_eq!(
             get_str(&nodes[0].raw, "dialer-proxy").as_deref(),
             Some("US")
         );
-        assert_eq!(get_str(&nodes[1].raw, "type").as_deref(), Some("vless"));
+        assert_eq!(get_str(&nodes[1].raw, "network").as_deref(), Some("ws"));
+        let ws_opts = nodes[1]
+            .raw
+            .get(Value::String("ws-opts".to_string()))
+            .and_then(|v| v.as_mapping())
+            .expect("ws-opts present");
+        assert_eq!(get_str(ws_opts, "path").as_deref(), Some("/ws"));
+        assert_eq!(get_str(&nodes[2].raw, "network").as_deref(), Some("grpc"));
     }
 
     #[test]
