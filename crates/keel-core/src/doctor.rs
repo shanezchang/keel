@@ -43,7 +43,7 @@ pub async fn run_doctor(cfg: &KeelConfig, paths: &KeelPaths) -> Result<DoctorRep
     });
 
     // 2. Proxy core binary
-    match cfg.resolve_core_binary() {
+    match cfg.resolve_core_binary(paths) {
         Some(bin) => checks.push(CheckItem {
             name: "core_binary".to_string(),
             status: "ok".to_string(),
@@ -52,7 +52,8 @@ pub async fn run_doctor(cfg: &KeelConfig, paths: &KeelPaths) -> Result<DoctorRep
         None => checks.push(CheckItem {
             name: "core_binary".to_string(),
             status: "fail".to_string(),
-            detail: "mihomo binary not found; set core.binary_path in keel.toml".to_string(),
+            detail: "mihomo binary not found; run `keel core install` or set core.binary_path"
+                .to_string(),
         }),
     }
 
@@ -94,7 +95,9 @@ pub async fn run_doctor(cfg: &KeelConfig, paths: &KeelPaths) -> Result<DoctorRep
 }
 
 pub async fn probe_http(name: &str, url: &str, proxy: Option<&str>) -> CheckItem {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(6));
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent("keel-probe/0.2");
     builder = match proxy {
         Some(p) => match reqwest::Proxy::all(p) {
             Ok(px) => builder.proxy(px),
@@ -178,36 +181,21 @@ fn check_dns_sanity() -> CheckItem {
 
 #[cfg(windows)]
 fn check_wininet_proxy() -> CheckItem {
-    let out = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "$p = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; Write-Output \"$($p.ProxyEnable)|$($p.ProxyServer)\"",
-        ])
-        .output();
-
-    match out {
-        Ok(o) if o.status.success() => {
-            let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let (enabled, server) = text.split_once('|').unwrap_or(("0", ""));
-            if enabled == "1" {
-                CheckItem {
-                    name: "wininet_proxy".to_string(),
-                    status: "ok".to_string(),
-                    detail: format!("enabled ({server})"),
-                }
-            } else {
-                CheckItem {
-                    name: "wininet_proxy".to_string(),
-                    status: "warn".to_string(),
-                    detail: "disabled (WinINET ProxyEnable=0)".to_string(),
-                }
-            }
-        }
-        _ => CheckItem {
+    match crate::wininet::get_status() {
+        Ok(st) if st.enabled => CheckItem {
+            name: "wininet_proxy".to_string(),
+            status: "ok".to_string(),
+            detail: format!("enabled ({})", st.server),
+        },
+        Ok(_) => CheckItem {
             name: "wininet_proxy".to_string(),
             status: "warn".to_string(),
-            detail: "unable to query WinINET registry".to_string(),
+            detail: "disabled (WinINET ProxyEnable=0)".to_string(),
+        },
+        Err(e) => CheckItem {
+            name: "wininet_proxy".to_string(),
+            status: "warn".to_string(),
+            detail: format!("unable to query WinINET registry: {e}"),
         },
     }
 }

@@ -2,6 +2,7 @@ use crate::config::{KeelConfig, SourceTier};
 use crate::parser::ProxyNode;
 use anyhow::Result;
 use serde_yaml_ng::{Mapping, Value};
+use std::collections::HashSet;
 use std::path::Path;
 
 const DEFAULT_FAKE_IP_FILTER: &[&str] = &[
@@ -52,9 +53,13 @@ pub fn compile_mihomo_config(
     insert_str(&mut root, "find-process-mode", "strict");
     insert_u64(&mut root, "keep-alive-idle", 15);
     insert_u64(&mut root, "keep-alive-interval", 15);
-    insert_str(&mut root, "global-client-fingerprint", "chrome");
     insert_str(&mut root, "external-controller", &cfg.core.controller_addr);
     insert_str(&mut root, "secret", controller_secret);
+
+    // Mount Zashboard / static Web UI automatically when installed inside core/ui.
+    if core_dir.join("ui").join("index.html").exists() {
+        insert_str(&mut root, "external-ui", "ui");
+    }
 
     let mut profile = Mapping::new();
     insert_bool(&mut profile, "store-selected", true);
@@ -77,16 +82,33 @@ pub fn compile_mihomo_config(
         Value::Mapping(build_tun(cfg)),
     );
 
+    let (groups, group_names) = build_proxy_groups(nodes);
+
+    // Guard against dangling dialer-proxy targets before emitting proxies.
+    let mut valid_targets: HashSet<String> = nodes.iter().map(|n| n.name.clone()).collect();
+    for g in &group_names {
+        valid_targets.insert(g.clone());
+    }
+    valid_targets.insert("DIRECT".to_string());
+
     let proxy_values: Vec<Value> = nodes
         .iter()
-        .map(|n| Value::Mapping(n.raw.clone()))
+        .map(|n| {
+            let mut m = n.raw.clone();
+            let key = Value::String("dialer-proxy".to_string());
+            if let Some(target) = m.get(&key).and_then(|v| v.as_str())
+                && !valid_targets.contains(target)
+            {
+                m.remove(&key);
+            }
+            Value::Mapping(m)
+        })
         .collect();
     root.insert(
         Value::String("proxies".to_string()),
         Value::Sequence(proxy_values),
     );
 
-    let (groups, group_names) = build_proxy_groups(nodes);
     root.insert(
         Value::String("proxy-groups".to_string()),
         Value::Sequence(groups),

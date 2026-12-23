@@ -105,19 +105,42 @@ fn parse_clash_yaml_proxies(raw_payload: &str) -> Result<Vec<Mapping>> {
     let Some(root) = doc.as_mapping() else {
         bail!("upstream Clash YAML root is not a mapping");
     };
-    let Some(proxies_val) = root.get(Value::String("proxies".to_string())) else {
-        return Ok(Vec::new());
-    };
-    let Some(seq) = proxies_val.as_sequence() else {
-        bail!("upstream Clash YAML `proxies` field is not a sequence");
-    };
 
-    let mut out = Vec::with_capacity(seq.len());
-    for item in seq {
-        if let Some(map) = item.as_mapping() {
-            out.push(map.clone());
+    let mut out = Vec::new();
+
+    // 1. Standard `proxies` (or legacy `Proxy`) top-level list.
+    for key in ["proxies", "Proxy"] {
+        if let Some(val) = root.get(Value::String(key.to_string()))
+            && let Some(seq) = val.as_sequence()
+        {
+            for item in seq {
+                if let Some(map) = item.as_mapping() {
+                    out.push(map.clone());
+                }
+            }
         }
     }
+
+    // 2. Inline `proxy-providers.<name>.payload` lists used by modern Mihomo profiles.
+    if let Some(providers) = root
+        .get(Value::String("proxy-providers".to_string()))
+        .and_then(|v| v.as_mapping())
+    {
+        for (_prov_name, prov_val) in providers {
+            if let Some(prov_map) = prov_val.as_mapping()
+                && let Some(payload) = prov_map
+                    .get(Value::String("payload".to_string()))
+                    .and_then(|v| v.as_sequence())
+            {
+                for item in payload {
+                    if let Some(map) = item.as_mapping() {
+                        out.push(map.clone());
+                    }
+                }
+            }
+        }
+    }
+
     Ok(out)
 }
 
@@ -561,5 +584,36 @@ proxies:
         let nodes = deduplicate_nodes(extract_nodes(yaml, &src).expect("ok"));
         assert_eq!(nodes.len(), 2);
         assert_ne!(nodes[0].name, nodes[1].name);
+    }
+
+    #[test]
+    fn extracts_inline_proxy_provider_payloads() {
+        let mut src = sample_source(SourceKind::LocalYaml, SourceTier::Residential);
+        src.include = Some("Virgin".to_string());
+        src.dialer_proxy = Some("Fallback-VPS".to_string());
+        let yaml = r#"
+proxy-providers:
+  CustomPool:
+    type: http
+    payload:
+      - name: "US-NY Virgin"
+        type: socks5
+        server: 203.0.113.10
+        port: 1080
+        dialer-proxy: "Old-Relay"
+      - name: "US-West 9929"
+        type: ss
+        server: 198.51.100.20
+        port: 8388
+        cipher: chacha20-ietf-poly1305
+        password: "dummy"
+"#;
+        let nodes = extract_nodes(yaml, &src).expect("ok");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "US-NY Virgin");
+        assert_eq!(
+            get_str(&nodes[0].raw, "dialer-proxy").as_deref(),
+            Some("Fallback-VPS")
+        );
     }
 }

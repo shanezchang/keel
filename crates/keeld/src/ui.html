@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Keel Console</title>
+<style>
+  :root {
+    --bg: #f6f5f0; --panel: #ffffff; --ink: #171717; --muted: #666660;
+    --line: #e4e2d8; --ok: #157a4f; --warn: #b4690e; --err: #b42318;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121210; --panel: #1b1b18; --ink: #ecebe4; --muted: #99978d;
+      --line: #2d2d28; --ok: #34c785; --warn: #eab308; --err: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--ink);
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; display: grid; gap: 16px; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; letter-spacing: 0.04em; }
+  .pill { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); font-weight: 600; font-size: 12px; }
+  .pill.healthy { color: var(--ok); border-color: var(--ok); }
+  .pill.degraded, .pill.failover, .pill.restarting { color: var(--warn); border-color: var(--warn); }
+  .pill.isp_down { color: var(--err); border-color: var(--err); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+  .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .val { font-size: 18px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input, select, button {
+    font: inherit; padding: 6px 10px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button:hover { border-color: var(--ink); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="row">
+      <h1>KEEL</h1>
+      <span id="phase" class="pill">connecting</span>
+      <span id="mode" class="muted"></span>
+    </div>
+    <div class="row">
+      <input id="token" type="password" placeholder="Bearer token (control.secret)" size="28" />
+      <button onclick="saveToken()">Connect</button>
+      <button onclick="reloadCore()">Reload</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="label">Core PID</div><div id="pid" class="val">-</div></div>
+    <div class="card"><div class="label">Core RSS</div><div id="mem" class="val">-</div></div>
+    <div class="card"><div class="label">Probe RTT</div><div id="rtt" class="val">-</div></div>
+    <div class="card"><div class="label">Active Route</div><div id="active" class="val">-</div></div>
+    <div class="card"><div class="label">Failovers / Restarts</div><div id="counts" class="val">-</div></div>
+  </div>
+
+  <div class="card">
+    <div class="label" style="margin-bottom:8px;">Recent Ledger Events</div>
+    <table>
+      <thead><tr><th>Time (UTC)</th><th>Level</th><th>Kind</th><th>Summary</th></tr></thead>
+      <tbody id="events"><tr><td colspan="4" class="muted">Enter token from control.secret to load telemetry.</td></tr></tbody>
+    </table>
+  </div>
+</div>
+<script>
+const tokenInput = document.getElementById('token');
+tokenInput.value = sessionStorage.getItem('keel_token') || '';
+
+function saveToken() {
+  sessionStorage.setItem('keel_token', tokenInput.value.trim());
+  refresh();
+}
+function headers() {
+  const t = sessionStorage.getItem('keel_token') || '';
+  return t ? { 'Authorization': 'Bearer ' + t } : {};
+}
+async function refresh() {
+  const t = sessionStorage.getItem('keel_token');
+  if (!t) return;
+  try {
+    const [sRes, eRes] = await Promise.all([
+      fetch('/status', { headers: headers() }),
+      fetch('/events', { headers: headers() })
+    ]);
+    if (!sRes.ok) {
+      document.getElementById('phase').textContent = 'unauthorized';
+      return;
+    }
+    const s = await sRes.json();
+    const p = document.getElementById('phase');
+    p.textContent = s.phase;
+    p.className = 'pill ' + s.phase;
+    document.getElementById('mode').textContent = s.shadow_mode ? '[shadow]' : '[live]';
+    document.getElementById('pid').textContent = s.core_pid ?? '-';
+    document.getElementById('mem').textContent = s.core_memory_mb != null ? s.core_memory_mb + ' MB' : '-';
+    document.getElementById('rtt').textContent = s.last_probe_ms != null ? s.last_probe_ms + ' ms' : '-';
+    document.getElementById('active').textContent = s.active_selection || '-';
+    document.getElementById('counts').textContent = s.switches_count + ' / ' + s.restarts_count;
+
+    if (eRes.ok) {
+      const evs = await eRes.json();
+      const tbody = document.getElementById('events');
+      tbody.innerHTML = evs.slice(0, 25).map(e =>
+        `<tr><td>${e.ts.slice(0,19).replace('T',' ')}</td><td>${e.severity}</td><td>${e.kind}</td><td>${e.summary}</td></tr>`
+      ).join('') || '<tr><td colspan="4" class="muted">No events recorded.</td></tr>';
+    }
+  } catch (err) {
+    document.getElementById('phase').textContent = 'offline';
+  }
+}
+async function reloadCore() {
+  await fetch('/reload', { method: 'POST', headers: headers() });
+  refresh();
+}
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>

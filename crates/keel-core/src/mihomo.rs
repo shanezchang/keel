@@ -131,11 +131,11 @@ impl MihomoClient {
         Ok(body.delay)
     }
 
-    pub async fn reload_config(&self, runtime_path: &Path) -> Result<()> {
+    pub async fn reload_config_payload(&self, yaml_content: &str) -> Result<()> {
         let url = format!("{}/configs?force=true", self.base_url);
         let resp = self
             .auth(self.http.put(&url))
-            .json(&json!({ "path": runtime_path.to_string_lossy() }))
+            .json(&json!({ "path": "", "payload": yaml_content }))
             .send()
             .await?;
         if !resp.status().is_success() {

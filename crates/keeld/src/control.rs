@@ -4,30 +4,36 @@ use keel_core::config::{KeelConfig, KeelPaths};
 use keel_core::ledger::Ledger;
 use keel_core::mihomo::MihomoClient;
 use serde_json::json;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tracing::{error, info};
 
+const CONSOLE_HTML: &str = include_str!("ui.html");
+
 pub async fn run_control_server(
     cfg: KeelConfig,
     paths: KeelPaths,
+    runtime_path: PathBuf,
     secret: String,
     state: Arc<RwLock<WatchdogSnapshot>>,
 ) -> Result<()> {
     let listener = TcpListener::bind(&cfg.watchdog.control_addr).await?;
-    info!(addr = %cfg.watchdog.control_addr, "control API listening");
+    info!(addr = %cfg.watchdog.control_addr, "control API & console listening");
 
     loop {
         let (stream, _) = listener.accept().await?;
         let cfg = cfg.clone();
         let paths = paths.clone();
+        let runtime_path = runtime_path.clone();
         let secret = secret.clone();
         let state = Arc::clone(&state);
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, cfg, paths, secret, state).await {
+            if let Err(e) = handle_connection(stream, cfg, paths, runtime_path, secret, state).await
+            {
                 error!("control API request error: {e}");
             }
         });
@@ -38,6 +44,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     cfg: KeelConfig,
     paths: KeelPaths,
+    runtime_path: PathBuf,
     secret: String,
     state: Arc<RwLock<WatchdogSnapshot>>,
 ) -> Result<()> {
@@ -51,7 +58,14 @@ async fn handle_connection(
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("/");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/");
+
+    // Serve static console HTML shell unauthenticated; API calls strictly require Bearer token.
+    if method == "GET" && (path == "/" || path == "/ui") {
+        write_html(&mut stream, CONSOLE_HTML).await?;
+        return Ok(());
+    }
 
     let mut authorized = false;
     let expected_auth = format!("Bearer {secret}");
@@ -81,8 +95,9 @@ async fn handle_connection(
             write_json(&mut stream, 200, &snap).await?;
         }
         ("POST", "/reload") => {
+            let yaml = std::fs::read_to_string(&runtime_path)?;
             let client = MihomoClient::new(&cfg.core.controller_addr, &secret)?;
-            match client.reload_config(&paths.runtime_file()).await {
+            match client.reload_config_payload(&yaml).await {
                 Ok(()) => write_json(&mut stream, 200, &json!({ "reloaded": true })).await?,
                 Err(e) => {
                     write_json(&mut stream, 500, &json!({ "error": e.to_string() })).await?;
@@ -99,6 +114,17 @@ async fn handle_connection(
         }
     }
 
+    Ok(())
+}
+
+async fn write_html(stream: &mut TcpStream, body: &str) -> Result<()> {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.shutdown().await?;
     Ok(())
 }
 

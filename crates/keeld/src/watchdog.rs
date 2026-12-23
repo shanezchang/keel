@@ -23,6 +23,7 @@ pub enum WatchdogPhase {
 #[derive(Debug, Clone, Serialize)]
 pub struct WatchdogSnapshot {
     pub phase: WatchdogPhase,
+    pub shadow_mode: bool,
     pub started_at: DateTime<Utc>,
     pub last_probe_at: Option<DateTime<Utc>>,
     pub last_probe_ms: Option<u64>,
@@ -31,12 +32,14 @@ pub struct WatchdogSnapshot {
     pub restarts_count: u64,
     pub active_selection: Option<String>,
     pub core_pid: Option<u32>,
+    pub core_memory_mb: Option<u64>,
 }
 
 impl Default for WatchdogSnapshot {
     fn default() -> Self {
         Self {
             phase: WatchdogPhase::Starting,
+            shadow_mode: false,
             started_at: Utc::now(),
             last_probe_at: None,
             last_probe_ms: None,
@@ -45,6 +48,7 @@ impl Default for WatchdogSnapshot {
             restarts_count: 0,
             active_selection: None,
             core_pid: None,
+            core_memory_mb: None,
         }
     }
 }
@@ -68,12 +72,13 @@ pub async fn run_watchdog_loop(
     let retry_delay = Duration::from_secs(cfg.watchdog.retry_delay_secs.max(1));
     let timeout = Duration::from_millis(cfg.watchdog.probe_timeout_ms.max(1000));
     let proxy_url = format!("http://127.0.0.1:{}", cfg.core.mixed_port);
+    let mut mem_breach_streak: u32 = 0;
 
-    // Give core a brief warm-up window after spawn.
+    // Brief warm-up window after core spawn.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     loop {
-        // 1. Ensure child process is alive.
+        // 1. Ensure child process is alive and sample RSS memory.
         {
             let mut sup = supervisor.lock().await;
             if !sup.is_alive() {
@@ -84,6 +89,7 @@ pub async fn run_watchdog_loop(
                         s.phase = WatchdogPhase::Restarting;
                         s.restarts_count += 1;
                         s.core_pid = Some(pid);
+                        mem_breach_streak = 0;
                         record_ledger(
                             &paths,
                             "restart",
@@ -97,8 +103,48 @@ pub async fn run_watchdog_loop(
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
+            }
+
+            let mem_mb = sup.memory_mb();
+            {
+                let mut s = state.write().await;
+                s.core_pid = sup.pid();
+                s.core_memory_mb = mem_mb;
+            }
+
+            // Memory ceiling guard: restart core cleanly after 3 consecutive readings above limit.
+            if let Some(mb) = mem_mb
+                && cfg.watchdog.max_memory_mb > 0
+                && mb > cfg.watchdog.max_memory_mb
+            {
+                mem_breach_streak += 1;
+                if mem_breach_streak >= 3 {
+                    warn!(
+                        mem_mb = mb,
+                        limit_mb = cfg.watchdog.max_memory_mb,
+                        "proxy core exceeded memory ceiling; restarting gracefully"
+                    );
+                    if let Ok(pid) = sup.restart() {
+                        let mut s = state.write().await;
+                        s.phase = WatchdogPhase::Restarting;
+                        s.restarts_count += 1;
+                        s.core_pid = Some(pid);
+                        mem_breach_streak = 0;
+                        record_ledger(
+                            &paths,
+                            "memory_restart",
+                            "warn",
+                            &format!(
+                                "core RSS {mb}MB exceeded {}MB ceiling; restarted (PID {pid})",
+                                cfg.watchdog.max_memory_mb
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                }
             } else {
-                state.write().await.core_pid = sup.pid();
+                mem_breach_streak = 0;
             }
         }
 
@@ -161,7 +207,6 @@ pub async fn run_watchdog_loop(
                 };
 
                 if failures >= cfg.watchdog.fail_threshold {
-                    // Verify physical internet before mutating proxy state.
                     if !probe_direct(&cfg.watchdog.direct_probe_url, timeout).await {
                         let mut s = state.write().await;
                         if s.phase != WatchdogPhase::IspDown {
@@ -178,7 +223,6 @@ pub async fn run_watchdog_loop(
                         continue;
                     }
 
-                    // Physical internet is healthy -> attempt automatic failover.
                     state.write().await.phase = WatchdogPhase::Failover;
                     match attempt_failover(&mihomo, &cfg, timeout).await {
                         Some((target, ms)) => {

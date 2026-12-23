@@ -12,9 +12,9 @@ This document defines the non-negotiable rules for working in the `keel` reposit
 Keep the repository flat, predictable, and free of sprawl. Do not drop scratch scripts, ad-hoc notes, or duplicate configs in the root directory.
 
 - Root files are strictly limited to: `Cargo.toml`, `Cargo.lock`, `README.md`, `AGENTS.md`, `LICENSE`, `.gitignore`.
-- `crates/keel-core`: Pure domain logic — declarative `keel.toml` schema, zero-trust subscription parser, sovereign runtime config compiler, atomic Last-Known-Good snapshot store, core REST client & validator, SQLite WAL ledger, and host diagnostics. Must have **no** daemon event loop or UI/tray code.
-- `crates/keeld`: Background supervisor daemon — OS process supervision (Win32 Job Object with `KILL_ON_JOB_CLOSE`), hysteresis active watchdog, and local authenticated control API.
-- `crates/keel-cli`: Thin user-facing CLI (`keel`) — command parsing, human/JSON formatting, delegating all logic to `keel-core` or `keeld`.
+- `crates/keel-core`: Pure domain logic — declarative `keel.toml` schema & shadow mode overrides (`config`), zero-trust subscription parser (`parser`), sovereign runtime config compiler (`compiler`), atomic Last-Known-Good snapshot store (`snapshot`), standalone core/geodata/UI installer (`assets`), native WinINET registry/broadcast control (`wininet`), core REST client & validator (`mihomo`), SQLite WAL ledger (`ledger`), and host diagnostics (`doctor`). Must have **no** daemon event loop or Windows SCM code.
+- `crates/keeld`: Background supervisor daemon — OS process supervision with Win32 Job Object (`KILL_ON_JOB_CLOSE`) and RSS memory sampling (`supervisor`), hysteresis active watchdog with memory ceiling guard (`watchdog`), authenticated local HTTP control API & embedded Web Console (`control`, `ui.html`), and Windows Service SCM host (`service`).
+- `crates/keel-cli`: Thin user-facing CLI (`keel`) — command parsing, human/JSON formatting, Windows Service `sc.exe` management, delegating domain logic to `keel-core` or `keeld`.
 - `docs/`: Concise, high-signal technical documentation (`architecture.md` and focused ADRs only).
 - `scripts/`: Repo hygiene and developer automation scripts only.
 
@@ -43,11 +43,12 @@ Documentation drift is treated as a bug.
 
 ## 5. Technical Invariants
 
-- **Zero-trust upstream ingestion**: Subscription parsing must extract **only** proxy node definitions. Upstream DNS, routing rules, fake-ip ranges, scripts, and TUN directives from third-party subscriptions are always discarded.
-- **Sovereign network defaults**: Compiled runtime configs must enforce RFC 2544 `198.18.0.1/16` Fake-IP, explicit `fake-ip-filter` bypasses for local/LAN/NCSI domains, encrypted DoH/DoT DNS with `prefer-h3: false`, and `mihomo -t` validation prior to atomic swap.
-- **Atomic snapshots**: Failed subscription fetches must never overwrite or clear the last known good snapshot.
+- **Zero-trust upstream ingestion**: Subscription parsing must extract **only** proxy node definitions (supporting `proxies`, legacy `Proxy`, inline `proxy-providers.*.payload`, and Base64/plain URI lists). Upstream DNS, routing rules, fake-ip ranges, scripts, and TUN directives from third-party subscriptions are always discarded.
+- **Sovereign network defaults**: Compiled runtime configs must enforce RFC 2544 `198.18.0.1/16` Fake-IP, explicit `fake-ip-filter` bypasses for local/LAN/NCSI domains, encrypted DoH/DoT DNS with `prefer-h3: false`, valid `dialer-proxy` target checking, and `mihomo -t` validation prior to atomic swap.
+- **Atomic snapshots & reload safety**: Failed subscription fetches must never overwrite the Last-Known-Good snapshot. Live reloads must use payload reload (`PUT /configs?force=true`) and restore `runtime.last-good.yaml` if live reload fails.
+- **Zero-impact shadow isolation**: `--shadow` mode must never bind production ports, create a TUN interface, or mutate WinINET settings.
 - **No orphan cores**: On Windows, child proxy cores spawned by `keeld` must be bound to a Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-- **No stranded system proxy**: If `keel` manages WinINET proxy state, graceful shutdown and crash recovery must leave the host with clean connectivity.
+- **Self-contained runtime**: Keel must function cleanly using its own `%LOCALAPPDATA%\Keel\core\` binary and geodata with zero dependency on any external desktop proxy client.
 
 ## 6. Mandatory Pre-Push Verification Gate
 

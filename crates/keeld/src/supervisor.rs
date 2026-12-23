@@ -15,6 +15,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+#[cfg(windows)]
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -89,6 +91,25 @@ impl ManagedChild {
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+
+    #[cfg(windows)]
+    fn working_set_mb(&self) -> Option<u64> {
+        unsafe {
+            let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let handle = self.child.as_raw_handle() as HANDLE;
+            if K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) != 0 {
+                Some((counters.WorkingSetSize as u64) / (1024 * 1024))
+            } else {
+                None
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn working_set_mb(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl Drop for ManagedChild {
@@ -156,5 +177,9 @@ impl CoreSupervisor {
 
     pub fn pid(&self) -> Option<u32> {
         self.current.as_ref().map(|c| c.pid())
+    }
+
+    pub fn memory_mb(&self) -> Option<u64> {
+        self.current.as_ref().and_then(|c| c.working_set_mb())
     }
 }

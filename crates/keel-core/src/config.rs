@@ -4,6 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+pub const SHADOW_MIXED_PORT: u16 = 17899;
+pub const SHADOW_CONTROLLER_ADDR: &str = "127.0.0.1:19097";
+pub const SHADOW_CONTROL_ADDR: &str = "127.0.0.1:17898";
+pub const SHADOW_DNS_LISTEN: &str = "127.0.0.1:11053";
+
 #[derive(Debug, Clone)]
 pub struct KeelPaths {
     pub home: PathBuf,
@@ -33,6 +38,7 @@ impl KeelPaths {
         fs::create_dir_all(&self.home)?;
         fs::create_dir_all(self.snapshots_dir())?;
         fs::create_dir_all(self.core_dir())?;
+        fs::create_dir_all(self.ui_dir())?;
         Ok(())
     }
 
@@ -41,11 +47,19 @@ impl KeelPaths {
     }
 
     pub fn runtime_file(&self) -> PathBuf {
-        self.home.join("runtime.yaml")
+        self.core_dir().join("runtime.yaml")
+    }
+
+    pub fn last_good_runtime_file(&self) -> PathBuf {
+        self.core_dir().join("runtime.last-good.yaml")
     }
 
     pub fn candidate_file(&self) -> PathBuf {
-        self.home.join("runtime.candidate.yaml")
+        self.core_dir().join("runtime.candidate.yaml")
+    }
+
+    pub fn shadow_runtime_file(&self) -> PathBuf {
+        self.core_dir().join("runtime.shadow.yaml")
     }
 
     pub fn secret_file(&self) -> PathBuf {
@@ -62,6 +76,18 @@ impl KeelPaths {
 
     pub fn core_dir(&self) -> PathBuf {
         self.home.join("core")
+    }
+
+    pub fn ui_dir(&self) -> PathBuf {
+        self.core_dir().join("ui")
+    }
+
+    pub fn standalone_core_binary(&self) -> PathBuf {
+        if cfg!(windows) {
+            self.core_dir().join("mihomo.exe")
+        } else {
+            self.core_dir().join("mihomo")
+        }
     }
 
     pub fn ensure_control_secret(&self) -> Result<String> {
@@ -103,13 +129,32 @@ impl KeelConfig {
         Ok(cfg)
     }
 
-    pub fn resolve_core_binary(&self) -> Option<PathBuf> {
+    /// Returns an isolated copy that never touches active ports, TUN, or WinINET.
+    pub fn with_shadow_mode(&self) -> Self {
+        let mut s = self.clone();
+        s.core.mixed_port = SHADOW_MIXED_PORT;
+        s.core.controller_addr = SHADOW_CONTROLLER_ADDR.to_string();
+        s.core.manage_wininet = false;
+        s.tun.enable = false;
+        s.dns.listen = SHADOW_DNS_LISTEN.to_string();
+        s.watchdog.control_addr = SHADOW_CONTROL_ADDR.to_string();
+        s
+    }
+
+    pub fn resolve_core_binary(&self, paths: &KeelPaths) -> Option<PathBuf> {
+        // 1. Prefer Keel's own standalone core binary inside %LOCALAPPDATA%\Keel\core\.
+        let standalone = paths.standalone_core_binary();
+        if standalone.exists() {
+            return Some(standalone);
+        }
+        // 2. Explicit override in keel.toml.
         if let Some(explicit) = &self.core.binary_path {
             let path = PathBuf::from(explicit);
             if path.exists() {
                 return Some(path);
             }
         }
+        // 3. Common fallback locations.
         let candidates = [
             "mihomo.exe",
             "mihomo",
@@ -137,6 +182,7 @@ pub struct CoreConfig {
     pub ipv6: bool,
     pub tcp_concurrent: bool,
     pub unified_delay: bool,
+    pub manage_wininet: bool,
 }
 
 impl Default for CoreConfig {
@@ -150,6 +196,7 @@ impl Default for CoreConfig {
             ipv6: false,
             tcp_concurrent: true,
             unified_delay: true,
+            manage_wininet: true,
         }
     }
 }
@@ -321,6 +368,7 @@ pub fn default_template_toml() -> &'static str {
 
 [core]
 engine = "mihomo"
+# Optional explicit path; by default Keel uses %LOCALAPPDATA%\Keel\core\mihomo.exe (install via `keel core install`)
 # binary_path = "C:\\Path\\To\\mihomo.exe"
 mixed_port = 7897
 controller_addr = "127.0.0.1:9097"
@@ -328,6 +376,7 @@ log_level = "info"
 ipv6 = false
 tcp_concurrent = true
 unified_delay = true
+manage_wininet = true
 
 [tun]
 enable = true
@@ -399,7 +448,7 @@ residential_domains = []
 # kind = "local_yaml"
 # tier = "residential"
 # path = "C:\\Users\\you\\AppData\\Local\\Keel\\residential.yaml"
-# dialer_proxy = "US"
+# dialer_proxy = "Fallback-VPS"
 "#
 }
 
@@ -415,5 +464,18 @@ mod tests {
         assert!(!cfg.dns.prefer_h3);
         assert_eq!(cfg.tun.stack, "mixed");
         assert!(cfg.core.tcp_concurrent);
+        assert!(cfg.core.manage_wininet);
+    }
+
+    #[test]
+    fn shadow_mode_isolates_ports_and_disables_tun_and_wininet() {
+        let cfg = KeelConfig::default();
+        let shadow = cfg.with_shadow_mode();
+        assert_eq!(shadow.core.mixed_port, SHADOW_MIXED_PORT);
+        assert_eq!(shadow.core.controller_addr, SHADOW_CONTROLLER_ADDR);
+        assert_eq!(shadow.watchdog.control_addr, SHADOW_CONTROL_ADDR);
+        assert_eq!(shadow.dns.listen, SHADOW_DNS_LISTEN);
+        assert!(!shadow.tun.enable);
+        assert!(!shadow.core.manage_wininet);
     }
 }
