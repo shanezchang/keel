@@ -458,7 +458,7 @@ async fn attempt_failover(
         .proxy_probe_urls
         .first()
         .map(String::as_str)
-        .unwrap_or("http://www.gstatic.com/generate_204");
+        .unwrap_or("https://www.gstatic.com/generate_204");
     let timeout_ms = timeout.as_millis() as u64;
 
     // Step 1: If currently on an auto group (e.g. Auto-Failover), force Mihomo to

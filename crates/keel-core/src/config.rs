@@ -293,7 +293,7 @@ impl Default for WatchdogConfig {
             auto_sync_interval_hours: 6,
             direct_probe_url: "https://www.baidu.com".to_string(),
             proxy_probe_urls: vec![
-                "http://www.gstatic.com/generate_204".to_string(),
+                "https://www.gstatic.com/generate_204".to_string(),
                 "https://cp.cloudflare.com/generate_204".to_string(),
             ],
             primary_group: "Select".to_string(),
@@ -433,7 +433,7 @@ max_memory_mb = 512
 auto_sync_interval_hours = 6
 direct_probe_url = "https://www.baidu.com"
 proxy_probe_urls = [
-  "http://www.gstatic.com/generate_204",
+  "https://www.gstatic.com/generate_204",
   "https://cp.cloudflare.com/generate_204",
 ]
 primary_group = "Select"

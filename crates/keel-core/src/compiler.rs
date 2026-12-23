@@ -639,7 +639,7 @@ fn make_probe_group(
     insert_str(&mut m, "name", name);
     insert_str(&mut m, "type", group_type);
     m.insert(Value::String("proxies".to_string()), str_seq(members));
-    insert_str(&mut m, "url", "http://www.gstatic.com/generate_204");
+    insert_str(&mut m, "url", "https://www.gstatic.com/generate_204");
     insert_u64(&mut m, "interval", interval);
     insert_u64(&mut m, "timeout", 5000);
     insert_u64(&mut m, "max-failed-times", 3);

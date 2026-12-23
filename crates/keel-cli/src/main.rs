@@ -457,7 +457,7 @@ async fn cmd_test(paths: &KeelPaths, shadow: bool) -> Result<()> {
         probe_http("direct", &cfg.watchdog.direct_probe_url, None).await,
         probe_http(
             "google",
-            "http://www.gstatic.com/generate_204",
+            "https://www.gstatic.com/generate_204",
             Some(&proxy),
         )
         .await,
